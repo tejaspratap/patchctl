@@ -1,0 +1,48 @@
+name: baseline-suggest
+
+# Daily: checks whether baseline.json is behind upstream security fixes.
+# When it is, the run fails (so maintainers get notified), the job summary
+# lists the raised minimums, and the proposed file is kept as an artifact.
+# Apply it locally with `make baseline-suggest` and open a PR.
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  suggest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Suggest
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # higher GitHub Advisory API rate limit
+        run: |
+          set +e
+          go run ./cmd/patchctl baseline suggest --baseline baseline.json --no-cache \
+            --write baseline.json --exit-code > suggest.txt 2>&1
+          rc=$?
+          set -e
+          cat suggest.txt
+          { echo '```'; cat suggest.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          case $rc in
+            0) echo "baseline.json is up to date" ;;
+            2) echo "::warning::baseline.json is behind upstream security fixes; see the job summary"; exit 2 ;;
+            *) exit "$rc" ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: baseline-suggested
+          path: baseline.json
+          retention-days: 14

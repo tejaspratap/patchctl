@@ -4,9 +4,10 @@ package detect
 import (
 	"context"
 	"regexp"
+	"sort"
 	"strings"
-	"time"
 
+	"github.com/tejaspratap/patchctl/internal/pkgmgr"
 	"github.com/tejaspratap/patchctl/internal/sys"
 	"github.com/tejaspratap/patchctl/internal/tools"
 	"github.com/tejaspratap/patchctl/internal/version"
@@ -27,25 +28,65 @@ type Installation struct {
 	Err               string `json:"error,omitempty"`
 }
 
-// Detector probes the host through sys.System.
-type Detector struct {
-	Sys sys.System
+// ID names the installation on the command line: "php@8.3", "node@deploy"
+// (a per-user install).
+func (i Installation) ID() string {
+	switch {
+	case i.User != "":
+		return i.Tool + "@" + i.User
+	case i.Line != "":
+		return i.Tool + "@" + i.Line
+	}
+	return i.Tool
 }
 
-// Detect probes the tool found on PATH. found is false when it isn't installed.
-// Problems after the binary is found are recorded in Installation.Err so one
-// broken tool never hides the others.
-func (d Detector) Detect(ctx context.Context, t tools.Tool) (inst Installation, found bool) {
-	path, err := d.Sys.LookPath(t.Binary)
-	if err != nil {
-		return Installation{}, false
-	}
-	inst = Installation{Tool: t.Name, Path: path}
-	if real, err := d.Sys.RealPath(path); err == nil {
-		inst.Path = real
-	}
+// Detector probes the host through sys.System. Mgr is nil on hosts without a
+// supported package manager; installs are then reported as manual.
+type Detector struct {
+	Sys sys.System
+	Mgr pkgmgr.Manager
+}
 
-	out, runErr := d.Sys.Output(ctx, inst.Path, t.Args...)
+// Detect finds every installed copy of the tool: the one on PATH plus
+// side-by-side installs (php8.3 next to php8.5, several JDKs). Problems
+// after a binary is found are recorded in Installation.Err so one broken
+// copy never hides the others.
+func (d Detector) Detect(ctx context.Context, t tools.Tool) []Installation {
+	var paths []string
+	if p, err := d.Sys.LookPath(t.Binary); err == nil {
+		paths = append(paths, p)
+	}
+	for _, g := range t.Globs {
+		m, _ := d.Sys.Glob(g)
+		sort.Strings(m)
+		paths = append(paths, m...)
+	}
+	var out []Installation
+	seenPath, seenPkg := map[string]bool{}, map[string]bool{}
+	for _, p := range paths {
+		real := p
+		if r, err := d.Sys.RealPath(p); err == nil {
+			real = r
+		}
+		if seenPath[real] {
+			continue
+		}
+		seenPath[real] = true
+		inst := d.probe(ctx, t, real)
+		if inst.Package != "" {
+			if seenPkg[inst.Package] {
+				continue
+			}
+			seenPkg[inst.Package] = true
+		}
+		out = append(out, inst)
+	}
+	return out
+}
+
+func (d Detector) probe(ctx context.Context, t tools.Tool, path string) Installation {
+	inst := Installation{Tool: t.Name, Path: path}
+	out, runErr := d.Sys.Output(ctx, path, t.Args...)
 	v, parseErr := t.Parse(out) // parse first: some probes exit non-zero yet print a version
 	if parseErr != nil {
 		if runErr != nil {
@@ -53,40 +94,39 @@ func (d Detector) Detect(ctx context.Context, t tools.Tool) (inst Installation, 
 		} else {
 			inst.Err = parseErr.Error()
 		}
-		return inst, true
+		return inst
 	}
 	inst.Version = v.String()
 	inst.Line = t.Line(v)
 	d.fillSource(ctx, &inst)
-	return inst, true
+	return inst
 }
 
 func (d Detector) fillSource(ctx context.Context, inst *Installation) {
 	if s, ok := sourceFromPath(inst.Path); ok {
 		inst.Source = s
+		inst.User = OwnerFromPath(inst.Path)
 		return
 	}
-	out, err := d.Sys.Output(ctx, "dpkg-query", "-S", inst.Path)
-	if err != nil {
+	if d.Mgr == nil {
 		inst.Source = SourceManual
 		return
 	}
-	pkg := parseDpkgOwner(out)
-	if pkg == "" {
+	pkg, err := d.Mgr.Owner(ctx, inst.Path)
+	if err != nil || pkg == "" {
 		inst.Source = SourceManual
 		return
 	}
 	inst.Package = pkg
-	out, err = d.Sys.Output(ctx, "apt-cache", "policy", pkg)
+	p, err := d.Mgr.Policy(ctx, pkg)
 	if err != nil {
 		inst.Source = SourceOtherRepo
-		inst.Err = "apt-cache policy failed: " + err.Error()
+		inst.Err = d.Mgr.Name() + ": " + err.Error()
 		return
 	}
-	p := ParsePolicy(out)
 	inst.PkgInstalled, inst.PkgCandidate = p.Installed, p.Candidate
-	inst.Source = Classify(p)
-	inst.CandidateSecurity = p.Candidate != p.Installed && p.CandidateIsSecurity()
+	inst.Source = Classify(d.Mgr.Name(), d.Mgr.LocalOrigin(), p)
+	inst.CandidateSecurity = p.HasUpgrade() && p.Security
 }
 
 var userNodeGlobs = []struct {
@@ -103,9 +143,12 @@ var nodeDirVersion = regexp.MustCompile(`/v(\d+\.\d+\.\d+)/`)
 
 // ScanUserNode lists Node versions installed per user with nvm or fnm (the
 // per-app-user layout on shared servers). It reads the version from the
-// directory name instead of executing binaries owned by other users.
+// directory name instead of executing binaries owned by other users, and
+// reports only the newest version per user and line: older copies are kept
+// by nvm for rollback, not used.
 func (d Detector) ScanUserNode(t tools.Tool) []Installation {
-	var out []Installation
+	best := map[string]Installation{}
+	var order []string
 	for _, g := range userNodeGlobs {
 		paths, err := d.Sys.Glob(g.pattern)
 		if err != nil {
@@ -115,18 +158,26 @@ func (d Detector) ScanUserNode(t tools.Tool) []Installation {
 			inst := Installation{Tool: t.Name, Path: p, User: OwnerFromPath(p), Source: g.src}
 			m := nodeDirVersion.FindStringSubmatch(p)
 			if m == nil {
-				inst.Err = "cannot read version from path"
-				out = append(out, inst)
 				continue
 			}
 			v, err := version.Parse(m[1])
 			if err != nil {
-				inst.Err = err.Error()
-			} else {
-				inst.Version, inst.Line = v.String(), t.Line(v)
+				continue
 			}
-			out = append(out, inst)
+			inst.Version, inst.Line = v.String(), t.Line(v)
+			k := inst.User + "/" + string(inst.Source) + "/" + inst.Line
+			cur, ok := best[k]
+			if !ok {
+				order = append(order, k)
+			}
+			if !ok || version.Compare(v, version.MustParse(cur.Version)) > 0 {
+				best[k] = inst
+			}
 		}
+	}
+	out := make([]Installation, 0, len(order))
+	for _, k := range order {
+		out = append(out, best[k])
 	}
 	return out
 }
@@ -143,16 +194,4 @@ func OwnerFromPath(p string) string {
 	}
 	user, _, _ := strings.Cut(rest, "/")
 	return user
-}
-
-const aptListsDir = "/var/lib/apt/lists"
-
-// AptListsAge reports how long ago `apt-get update` last refreshed the
-// package lists. Stale lists make apt-based results wrong.
-func (d Detector) AptListsAge(now time.Time) (time.Duration, bool) {
-	t, err := d.Sys.ModTime(aptListsDir)
-	if err != nil {
-		return 0, false
-	}
-	return now.Sub(t), true
 }

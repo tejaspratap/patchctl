@@ -69,6 +69,21 @@ func TestEvaluateDistroUsesAptAndHidesUpstreamColumns(t *testing.T) {
 	}
 }
 
+// Alpine ships new upstream releases, so upstream security data applies to
+// a distro candidate whose upstream version moved past the fix.
+func TestEvaluateDistroShippingUpstreamFix(t *testing.T) {
+	inst := detect.Installation{Tool: "php", Version: "8.3.14", Line: "8.3", Source: detect.SourceDistro,
+		Package: "php83", PkgInstalled: "8.3.14-r0", PkgCandidate: "8.3.37-r0"}
+	row := Evaluate(inst, Input{Line: php83, LineFound: true, HaveData: true, Manager: "apk"})
+	if row.Status != StatusSecurity || row.LatestSecurity != php83.LatestSecurity {
+		t.Fatalf("%+v", row)
+	}
+	inst.PkgCandidate = "8.3.15-r0" // newer, but not yet the fix
+	if got := Evaluate(inst, Input{Line: php83, LineFound: true, HaveData: true}).Status; got != StatusUpdate {
+		t.Fatalf("got %s", got)
+	}
+}
+
 func TestEvaluateBaseline(t *testing.T) {
 	in := Input{Line: php83, LineFound: true, HaveData: true, Recommended: "8.6"}
 	cases := []struct {

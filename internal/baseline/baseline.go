@@ -26,7 +26,7 @@ type Policy struct {
 	// Allowed maps each approved release line to its minimum version.
 	Allowed map[string]string `json:"allowed"`
 	// AllowDistro accepts Ubuntu/Debian archive packages, which are judged by
-	// apt (backported fixes) instead of by the minimums above.
+	// the package manager (backported fixes) instead of by the minimums above.
 	AllowDistro bool   `json:"allow_distro"`
 	Note        string `json:"note,omitempty"`
 }
@@ -117,7 +117,7 @@ func (f File) Check(inst detect.Installation) Verdict {
 		return Verdict{Kind: NoPolicy}
 	}
 	v := Verdict{TargetLine: p.TargetLine}
-	if inst.Source.UsesAptVersions() {
+	if inst.Source.UsesPkgVersions() {
 		if p.AllowDistro {
 			v.Kind = DistroAllowed
 			return v

@@ -1,6 +1,10 @@
 package detect
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/tejaspratap/patchctl/internal/pkgmgr"
+)
 
 const ubuntuNginxPolicy = `nginx:
   Installed: 1.24.0-2ubuntu7.1
@@ -44,60 +48,42 @@ const mirrorPolicy = `nginx:
         100 /var/lib/dpkg/status
 `
 
-func TestParsePolicy(t *testing.T) {
-	p := ParsePolicy(ubuntuNginxPolicy)
-	if p.Installed != "1.24.0-2ubuntu7.1" || p.Candidate != "1.24.0-2ubuntu7.5" {
-		t.Fatalf("installed/candidate = %q/%q", p.Installed, p.Candidate)
-	}
-	if got := len(p.Versions["1.24.0-2ubuntu7.5"]); got != 2 {
-		t.Fatalf("candidate has %d origins, want 2", got)
-	}
-	if got := p.Versions["1.24.0-2ubuntu7.1"]; len(got) != 1 || got[0] != "/var/lib/dpkg/status" {
-		t.Fatalf("installed origins = %v", got)
-	}
-	if !p.CandidateIsSecurity() {
-		t.Fatal("candidate is in noble-security, want CandidateIsSecurity")
-	}
-}
-
 func TestClassify(t *testing.T) {
 	cases := map[string]Source{
 		ubuntuNginxPolicy: SourceDistro,
 		ondrejPHPPolicy:   SourceOndrej,
-		localDebPolicy:    SourceDpkgOnly,
+		localDebPolicy:    SourceLocalPkg,
 		mirrorPolicy:      SourceOtherRepo,
 	}
 	for in, want := range cases {
-		if got := Classify(ParsePolicy(in)); got != want {
+		if got := Classify("apt", "/var/lib/dpkg/status", pkgmgr.ParseAptPolicy(in)); got != want {
 			t.Errorf("Classify(%q...) = %s, want %s", in[:20], got, want)
 		}
 	}
-	if ParsePolicy(ondrejPHPPolicy).CandidateIsSecurity() {
+	if pkgmgr.ParseAptPolicy(ondrejPHPPolicy).Security {
 		t.Error("ondrej candidate is not from a -security pocket")
 	}
-}
-
-func TestUsesAptVersions(t *testing.T) {
-	for s, want := range map[Source]bool{
-		SourceDistro: true, SourceOtherRepo: true,
-		SourceOndrej: false, SourceDpkgOnly: false, SourceNvm: false,
-	} {
-		if got := s.UsesAptVersions(); got != want {
-			t.Errorf("%s.UsesAptVersions() = %v, want %v", s, got, want)
+	dnf := map[string]Source{"remi-modular": SourceRemi, "appstream": SourceDistro, "baseos": SourceDistro, "epel": SourceOtherRepo,
+		"nodesource-nodejs": SourceNodeSource, "docker-ce-stable": SourceDocker, "nginx-stable": SourceNginxOrg, "ol9_appstream": SourceDistro}
+	for repo, want := range dnf {
+		p := pkgmgr.Policy{Installed: "1-1", Candidate: "1-1", Origins: map[string][]string{"1-1": {"@System", repo}}}
+		if got := Classify("dnf", "@System", p); got != want {
+			t.Errorf("dnf %s = %s, want %s", repo, got, want)
 		}
 	}
+	apk := pkgmgr.ParseApkPolicy("php83 policy:\n  8.3.37-r0:\n    lib/apk/db/installed\n    https://dl-cdn.alpinelinux.org/alpine/v3.24/community\n")
+	if got := Classify("apk", "lib/apk/db/installed", apk); got != SourceDistro {
+		t.Errorf("apk = %s", got)
+	}
 }
 
-func TestParseDpkgOwner(t *testing.T) {
-	cases := map[string]string{
-		"php8.3-cli: /usr/bin/php8.3\n":                                    "php8.3-cli",
-		"libc6:amd64: /lib/x86_64-linux-gnu/libc.so.6\n":                   "libc6",
-		"diversion by foo from: /usr/bin/x\nnginx-core: /usr/sbin/nginx\n": "nginx-core",
-		"": "",
-	}
-	for in, want := range cases {
-		if got := parseDpkgOwner(in); got != want {
-			t.Errorf("parseDpkgOwner(%q) = %q, want %q", in, got, want)
+func TestUsesPkgVersions(t *testing.T) {
+	for s, want := range map[Source]bool{
+		SourceDistro: true, SourceOtherRepo: true,
+		SourceOndrej: false, SourceLocalPkg: false, SourceNvm: false,
+	} {
+		if got := s.UsesPkgVersions(); got != want {
+			t.Errorf("%s.UsesPkgVersions() = %v, want %v", s, got, want)
 		}
 	}
 }
@@ -116,6 +102,6 @@ func TestSourceFromPath(t *testing.T) {
 		}
 	}
 	if _, ok := sourceFromPath("/usr/bin/php8.3"); ok {
-		t.Error("/usr/bin/php8.3 must fall through to dpkg")
+		t.Error("/usr/bin/php8.3 must fall through to the package manager")
 	}
 }

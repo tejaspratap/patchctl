@@ -25,6 +25,7 @@ const (
 type Tool struct {
 	Name       string   // CLI name, e.g. "php"
 	Binary     string   // executable to probe on PATH
+	Globs      []string // side-by-side installs that may not be on PATH (php8.3 next to php8.5)
 	Args       []string // arguments that print the version
 	EOLProduct string   // endoflife.date product slug
 	LineParts  int      // version parts forming a release line: 8.3 -> 2, node 20 -> 1
@@ -37,13 +38,13 @@ func (t Tool) Line(v version.V) string { return v.Prefix(t.LineParts) }
 
 // All lists the supported tools in display order.
 var All = []Tool{
-	{Name: "php", Binary: "php", Args: []string{"-v"}, EOLProduct: "php", LineParts: 2,
+	{Name: "php", Binary: "php", Globs: []string{"/usr/bin/php[0-9]*", "/opt/remi/php*/root/usr/bin/php"}, Args: []string{"-v"}, EOLProduct: "php", LineParts: 2,
 		Policy: NewestMaintained, Parse: regexParser(`PHP (\d+\.\d+\.\d+)`)},
 	{Name: "nginx", Binary: "nginx", Args: []string{"-v"}, EOLProduct: "nginx", LineParts: 2,
 		Policy: EvenMinor, Parse: regexParser(`nginx/(\d+\.\d+\.\d+)`)},
 	{Name: "node", Binary: "node", Args: []string{"--version"}, EOLProduct: "nodejs", LineParts: 1,
 		Policy: PreferLTS, Parse: regexParser(`v(\d+\.\d+\.\d+)`)},
-	{Name: "java", Binary: "java", Args: []string{"-version"}, EOLProduct: "eclipse-temurin", LineParts: 1,
+	{Name: "java", Binary: "java", Globs: []string{"/usr/lib/jvm/*/bin/java"}, Args: []string{"-version"}, EOLProduct: "eclipse-temurin", LineParts: 1,
 		Policy: PreferLTS, Parse: parseJava},
 	{Name: "docker", Binary: "dockerd", Args: []string{"--version"}, EOLProduct: "docker-engine", LineParts: 1,
 		Policy: NewestMaintained, Parse: regexParser(`Docker version (\d+\.\d+\.\d+)`)},

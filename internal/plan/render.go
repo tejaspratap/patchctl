@@ -26,11 +26,7 @@ func WriteText(w io.Writer, plans []Plan) {
 
 func writeOne(w io.Writer, pl Plan) {
 	in := pl.Installation
-	who := in.Tool
-	if in.User != "" {
-		who += " (" + in.User + ")"
-	}
-	fmt.Fprintf(w, "%s %s · source %s · %s\n", who, dash(in.Version), dash(string(in.Source)), in.Path)
+	fmt.Fprintf(w, "%s %s · source %s · %s\n", in.ID(), dash(in.Version), dash(string(in.Source)), in.Path)
 	c := pl.Current
 	if c.Name != "" {
 		sec := c.LatestSecurity
@@ -51,59 +47,66 @@ func writeOne(w io.Writer, pl Plan) {
 	}
 	for i, o := range pl.Options {
 		fmt.Fprintln(w)
-		lines := "stays on line " + o.FromLine
-		if o.Kind == "jump" {
-			lines = "line " + o.FromLine + " → " + o.ToLine
-		}
-		fmt.Fprintf(w, "[%d] %-5s %s → %s  (%s)  risk: %s\n", i+1, strings.ToUpper(o.Kind), o.From, dash(o.To), lines, o.Risk)
-		fmt.Fprintf(w, "    why:      %s\n", o.Why)
-		if o.Command != "" {
-			fmt.Fprintf(w, "    command:  %s   (automated in %s; until then run the steps below by hand)\n", o.Command, o.Available)
-		} else {
-			fmt.Fprintln(w, "    command:  none: this install is upgraded by hand")
-		}
-		if len(o.Packages) > 0 {
-			fmt.Fprintln(w, "    packages:")
-			for _, pk := range o.Packages {
-				switch {
-				case pk.Missing:
-					fmt.Fprintf(w, "      %-28s NOT AVAILABLE in apt\n", pk.Name)
-				case pk.From == "" && pk.To == "":
-					fmt.Fprintf(w, "      %-28s new (availability known once the repo is added)\n", pk.Name)
-				case pk.From == "":
-					fmt.Fprintf(w, "      %-28s new → %s\n", pk.Name, pk.To)
-				default:
-					fmt.Fprintf(w, "      %-28s %s → %s\n", pk.Name, pk.From, dash(pk.To))
-				}
-			}
-		}
-		list(w, "steps", o.Steps, true)
-		list(w, "by hand", o.Manual, len(o.Steps) == 0)
-		if o.Rollback != "" {
-			fmt.Fprintf(w, "    rollback: %s\n", o.Rollback)
-		}
-		list(w, "BLOCKED", o.Blockers, false)
+		WriteOption(w, i+1, o)
 	}
 	fmt.Fprintln(w)
 }
 
-func list(w io.Writer, title string, items []string, numbered bool) {
+// WriteOption renders one option with its steps.
+func WriteOption(w io.Writer, n int, o Option) {
+	lines := "stays on line " + o.FromLine
+	if o.Kind == "jump" {
+		lines = "line " + o.FromLine + " → " + o.ToLine
+	}
+	fmt.Fprintf(w, "[%d] %-5s %s → %s  (%s)  risk: %s\n", n, strings.ToUpper(o.Kind), o.From, dash(o.To), lines, o.Risk)
+	fmt.Fprintf(w, "    why:      %s\n", o.Why)
+	switch {
+	case o.Ready():
+		fmt.Fprintf(w, "    apply:    %s\n", o.Command)
+	case o.Automated:
+		fmt.Fprintf(w, "    apply:    blocked (see below)\n")
+	default:
+		fmt.Fprintln(w, "    apply:    by hand (patchctl can't automate this one)")
+	}
+	if o.Downtime != "" {
+		fmt.Fprintf(w, "    DOWNTIME: %s\n", o.Downtime)
+	}
+	if len(o.Packages) > 0 {
+		fmt.Fprintln(w, "    packages:")
+		for _, pk := range o.Packages {
+			switch {
+			case pk.Missing:
+				fmt.Fprintf(w, "      %-28s NOT AVAILABLE\n", pk.Name)
+			case pk.From == "" && pk.To == "":
+				fmt.Fprintf(w, "      %-28s new (checked once the repository is added)\n", pk.Name)
+			case pk.From == "":
+				fmt.Fprintf(w, "      %-28s new → %s\n", pk.Name, pk.To)
+			case pk.From == pk.To:
+				fmt.Fprintf(w, "      %-28s %s (unchanged)\n", pk.Name, pk.From)
+			default:
+				fmt.Fprintf(w, "      %-28s %s → %s\n", pk.Name, pk.From, dash(pk.To))
+			}
+		}
+	}
+	if len(o.Steps) > 0 {
+		fmt.Fprintln(w, "    steps:")
+		for i, s := range o.Steps {
+			fmt.Fprintf(w, "      %d. %s\n", i+1, s.Desc)
+		}
+	}
+	if o.Rollback != "" {
+		fmt.Fprintf(w, "    rollback: %s\n", o.Rollback)
+	}
+	list(w, "you still need to", o.Manual)
+	list(w, "BLOCKED", o.Blockers)
+}
+
+func list(w io.Writer, title string, items []string) {
 	if len(items) == 0 {
 		return
 	}
 	fmt.Fprintf(w, "    %s:\n", title)
-	for i, s := range items {
-		if numbered {
-			fmt.Fprintf(w, "      %d. %s\n", i+1, s)
-		} else {
-			fmt.Fprintf(w, "      - %s\n", s)
-		}
+	for _, s := range items {
+		fmt.Fprintf(w, "      - %s\n", s)
 	}
-}
-
-func dash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
 }

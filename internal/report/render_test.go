@@ -35,8 +35,8 @@ func TestWriteTable(t *testing.T) {
 	out := b.String()
 	for _, want := range []string{
 		"baseline: baseline.json", "LATEST SECURITY", "BASELINE MIN", "TARGET LINE",
-		"php", "8.3.37", "SECURITY", "node (webapp)", "EOL", "no feed",
-		"line 20 reached end of life", "warning: apt package lists", "patchctl plan <tool>",
+		"php", "8.3.37", "SECURITY", "node@webapp", "EOL", "no feed",
+		"line 20 reached end of life", "warning: apt package lists", "sudo patchctl upgrade",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("table missing %q:\n%s", want, out)

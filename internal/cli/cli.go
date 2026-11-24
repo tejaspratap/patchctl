@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/tejaspratap/patchctl/internal/baseline"
 	"github.com/tejaspratap/patchctl/internal/detect"
+	"github.com/tejaspratap/patchctl/internal/osinfo"
+	"github.com/tejaspratap/patchctl/internal/pkgmgr"
 	"github.com/tejaspratap/patchctl/internal/plan"
 	"github.com/tejaspratap/patchctl/internal/report"
 	"github.com/tejaspratap/patchctl/internal/sys"
@@ -35,6 +38,11 @@ type Deps struct {
 	Now              func() time.Time
 	Getenv           func(string) string
 	WriteFile        func(path string, b []byte) error
+	Stdin            io.Reader
+	IsTerminal       func() bool            // stdin is interactive
+	Lock             func() (func(), error) // exclusive lock for changes
+	Sleep            func(time.Duration)    // waits while verifying services
+	StateDir         string                 // runs, saved packages, backups
 	Version          string
 	BaselineURL      string // baked in at build time (-X main.baselineURL=...)
 	EmbeddedBaseline []byte // baseline.json as it was when the binary was built
@@ -42,18 +50,26 @@ type Deps struct {
 
 const etcBaseline = "/etc/patchctl/baseline.json"
 
-const usage = `patchctl: compare installed runtimes with upstream security releases and the team baseline
+const usage = `patchctl: find outdated runtimes and patch or upgrade them, with automatic rollback
 
 Usage:
-  patchctl status   [--json] [--all-users] [--tool php,node] [common flags]
-  patchctl plan     <tool> [--patch | --jump] [--line X] [--json] [--all-users] [common flags]
-  patchctl apply    <tool> --patch | --jump [--line X]        (not yet: v0.2 patch, v0.3 jump)
-  patchctl baseline show    [common flags]
-  patchctl baseline check   <file>
-  patchctl baseline suggest [--latest] [--write <file>] [--exit-code] [common flags]
+  patchctl status   [--json] [--tool php,node] [common flags]
+  patchctl upgrade  [--security | --patches] [--yes] [--allow-downtime] [--no-refresh] [--tool php,node]
+  patchctl plan     <tool>[@line|@user] [--patch | --jump] [--line X] [--json] [common flags]
+  patchctl apply    <tool>[@line|@user] --patch | --jump [--line X] [--yes] [--allow-downtime] [--no-refresh]
+  patchctl rollback [run-id] [--yes] [--force]
+  patchctl history
+  patchctl baseline show | check <file> | suggest [--latest] [--write <file>] [--exit-code]
   patchctl version
 
-Tools: php, nginx, node, java, docker, pnpm
+Tools: php, nginx, node, java, docker, pnpm. An install is addressed as tool@line (php@8.3) or,
+for per-user Node installs, tool@user (node@deploy).
+
+  upgrade   lists every available patch and version jump and applies the ones you pick.
+            Non-interactive: --yes with --security (security and below-baseline patches) or --patches.
+  apply     applies one option. Every change is journaled; if a step fails, everything already
+            done is undone automatically.
+  rollback  undoes a successful run (default: the latest one).
 
 Common flags:
   --baseline <path|https-url>  team baseline (default: $PATCHCTL_BASELINE, /etc/patchctl/baseline.json,
@@ -61,12 +77,13 @@ Common flags:
   --no-baseline                ignore the baseline
   --no-cache                   ignore cached upstream data
   --offline                    use cached data only; never call the network
+  --all-users=false            skip per-user nvm/fnm Node installs
 
-Exit codes (status):
-  0  everything is fine
-  1  patchctl itself failed
-  2  optional update available, or a tool could not be evaluated
-  3  action required: security fix, end-of-life line, below baseline, or unapproved line
+Exit codes:
+  status:          0 fine · 2 optional update or unknown · 3 action required (security, EOL, below baseline, unapproved)
+  apply/upgrade:   0 done or nothing to do · 1 refused or failed before changing anything
+                   4 failed and rolled back · 5 failed and the rollback did not complete (see the journal)
+  any:             1 patchctl itself failed
 `
 
 // Run executes patchctl and returns the process exit code.
@@ -82,6 +99,15 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, d Deps) i
 			return os.WriteFile(p, b, 0o644) // #nosec G306 -- baseline.json is a repo file, world-readable by design
 		}
 	}
+	if d.Stdin == nil {
+		d.Stdin = os.Stdin
+	}
+	if d.IsTerminal == nil {
+		d.IsTerminal = stdinIsTerminal
+	}
+	if d.Lock == nil {
+		d.Lock = lockHost
+	}
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 1
@@ -92,9 +118,13 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, d Deps) i
 	case "plan":
 		return cmdPlan(ctx, args[1:], stdout, stderr, d)
 	case "apply":
-		fmt.Fprintln(stderr, "patchctl: apply is not implemented yet (v0.2 adds --patch, v0.3 adds --jump).\n"+
-			"Run `patchctl plan <tool>` for the exact packages, steps and rollback, and run them by hand meanwhile.")
-		return 1
+		return cmdApply(ctx, args[1:], stdout, stderr, d)
+	case "upgrade":
+		return cmdUpgrade(ctx, args[1:], stdout, stderr, d)
+	case "rollback":
+		return cmdRollback(ctx, args[1:], stdout, stderr, d)
+	case "history":
+		return cmdHistory(args[1:], stdout, stderr, d)
 	case "baseline":
 		return cmdBaseline(ctx, args[1:], stdout, stderr, d)
 	case "version", "--version":
@@ -107,6 +137,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, d Deps) i
 		fmt.Fprintf(stderr, "patchctl: unknown command %q\n\n%s", args[0], usage)
 		return 1
 	}
+}
+
+func stdinIsTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // ---------------------------------------------------------------- status
@@ -131,43 +166,14 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer, d D
 	if err != nil {
 		return fail(stderr, err)
 	}
-
-	rep := report.Report{SchemaVersion: 1, GeneratedAt: d.Now().UTC(), PatchctlVersion: d.Version, Baseline: blLabel}
-	if d.Hostname != nil {
-		rep.Host, _ = d.Hostname()
-	}
-	usesApt := false
-	for _, t := range selected {
-		insts := s.collect(t, c.allUsers)
-		if len(insts) == 0 {
-			continue
-		}
-		td := s.data(t)
-		rec := upstream.Recommended(t.Policy, td.lines)
-		for _, inst := range insts {
-			if inst.Package != "" {
-				usesApt = true
-			}
-			l, found := td.line(inst.Line)
-			var v *baseline.Verdict
-			if bl != nil {
-				x := bl.Check(inst)
-				v = &x
-			}
-			rep.Rows = append(rep.Rows, report.Evaluate(inst, report.Input{
-				Line: l, LineFound: found, HaveData: len(td.lines) > 0, Recommended: rec, Baseline: v,
-			}))
-		}
-	}
-	if usesApt {
-		if age, ok := s.det.AptListsAge(d.Now()); ok && age > 24*time.Hour {
-			s.warn("apt package lists are %d days old; run `sudo apt-get update` for accurate apt results", int(age.Hours()/24))
-		}
-	}
-	rep.Warnings = s.allWarnings()
+	items := s.survey(selected, c.allUsers, bl, surveyOpts{})
+	rep := s.report(items, blLabel)
 
 	if len(rep.Rows) == 0 && !c.asJSON {
-		fmt.Fprintln(stdout, "No supported tools found on PATH (php, nginx, node, java, docker, pnpm). Try --all-users for nvm/fnm installs.")
+		fmt.Fprintln(stdout, "No supported tools found (php, nginx, node, java, docker, pnpm).")
+		for _, w := range rep.Warnings {
+			fmt.Fprintln(stdout, "warning:", w)
+		}
 		return 0
 	}
 	if c.asJSON {
@@ -181,86 +187,119 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer, d D
 	return report.ExitCode(rep.Worst())
 }
 
-// ------------------------------------------------------------------ plan
-
-func cmdPlan(ctx context.Context, args []string, stdout, stderr io.Writer, d Deps) int {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fail(stderr, errors.New("plan needs a tool: patchctl plan <php|nginx|node|java|docker|pnpm> [--patch|--jump] [--line X]"))
+func (s *session) report(items []item, blLabel string) report.Report {
+	rep := report.Report{SchemaVersion: 1, GeneratedAt: s.d.Now().UTC(), PatchctlVersion: s.d.Version, Baseline: blLabel, OS: s.os.String()}
+	if s.mgr != nil {
+		rep.PackageManager = s.mgr.Name()
 	}
-	t, ok := tools.ByName(args[0])
+	if s.d.Hostname != nil {
+		rep.Host, _ = s.d.Hostname()
+	}
+	packaged := false
+	for _, it := range items {
+		rep.Rows = append(rep.Rows, it.row)
+		if it.inst.Package != "" {
+			packaged = true
+		}
+	}
+	if packaged && s.mgr != nil {
+		if age, ok := s.mgr.MetadataAge(s.d.Now()); ok && age > 24*time.Hour {
+			s.warn("%s package lists are %d days old; run `%s` (or `sudo patchctl upgrade`, which refreshes them) for accurate results",
+				s.mgr.Name(), int(age.Hours()/24), strings.Join(s.mgr.Refresh(), " "))
+		}
+	}
+	rep.Warnings = s.allWarnings()
+	return rep
+}
+
+// ---------------------------------------------------------------- survey
+
+// item is one installation with its status and, when asked for, its plan.
+type item struct {
+	tool tools.Tool
+	inst detect.Installation
+	row  report.Row
+	plan plan.Plan
+}
+
+type surveyOpts struct {
+	plans  bool
+	want   plan.Want
+	line   string                         // --line: jump target
+	filter func(detect.Installation) bool // tool@selector
+}
+
+// survey detects every install of the selected tools, judges it and,
+// with opts.plans, builds its upgrade options.
+func (s *session) survey(selected []tools.Tool, allUsers bool, bl *baseline.File, opts surveyOpts) []item {
+	planner := plan.Planner{Sys: s.d.Sys, Mgr: s.mgr, Init: s.init, OS: s.os}
+	var out []item
+	for _, t := range selected {
+		insts := s.collect(t, allUsers)
+		if opts.filter != nil {
+			var keep []detect.Installation
+			for _, in := range insts {
+				if opts.filter(in) {
+					keep = append(keep, in)
+				}
+			}
+			insts = keep
+		}
+		if len(insts) == 0 {
+			continue
+		}
+		td := s.data(t)
+		rec := upstream.Recommended(t.Policy, td.lines)
+		for _, inst := range insts {
+			l, found := td.line(inst.Line)
+			var v *baseline.Verdict
+			if bl != nil {
+				x := bl.Check(inst)
+				v = &x
+			}
+			it := item{tool: t, inst: inst, row: report.Evaluate(inst, report.Input{
+				Line: l, LineFound: found, HaveData: len(td.lines) > 0, Recommended: rec, Baseline: v, Manager: s.mgrName(),
+			})}
+			if opts.plans {
+				target, reason := opts.line, "--line"
+				if target == "" && bl != nil {
+					if p, ok := bl.Tools[t.Name]; ok {
+						target, reason = p.TargetLine, "baseline target"
+					}
+				}
+				if target == "" {
+					target, reason = rec, "upstream recommendation"
+				}
+				tgt, tfound := td.line(target)
+				if !tfound {
+					tgt = upstream.Line{Name: target}
+				}
+				var minimum string
+				if v != nil {
+					minimum = v.Minimum
+				}
+				it.plan = planner.Build(s.ctx, plan.Request{
+					Tool: t, Inst: inst, Current: l, Target: tgt, TargetFound: tfound,
+					TargetReason: reason, BaselineMin: minimum, Want: opts.want,
+				})
+			}
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// selector parses "php", "php@8.3" or "node@deploy".
+func selector(arg string) (tools.Tool, func(detect.Installation) bool, error) {
+	name, sel, _ := strings.Cut(arg, "@")
+	t, ok := tools.ByName(name)
 	if !ok {
-		return fail(stderr, fmt.Errorf("unknown tool %q (known: %s)", args[0], strings.Join(tools.Names(), ", ")))
+		return t, nil, fmt.Errorf("unknown tool %q (known: %s)", name, strings.Join(tools.Names(), ", "))
 	}
-	fs := newFlagSet("plan", stderr)
-	var c common
-	c.register(fs)
-	patchOnly := fs.Bool("patch", false, "only the patch option (newest release in the installed line)")
-	jumpOnly := fs.Bool("jump", false, "only the version-jump option")
-	line := fs.String("line", "", "target line for the jump (default: baseline target_line, else upstream recommendation)")
-	if code, done := parse(fs, args[1:]); done {
-		return code
+	if sel == "" {
+		return t, nil, nil
 	}
-	want := plan.Both
-	switch {
-	case *patchOnly && *jumpOnly:
-		return fail(stderr, errors.New("--patch and --jump are exclusive; omit both to see both options"))
-	case *patchOnly:
-		want = plan.PatchOnly
-	case *jumpOnly:
-		want = plan.JumpOnly
-	}
-
-	s, err := newSession(ctx, d, c)
-	if err != nil {
-		return fail(stderr, err)
-	}
-	bl, _, err := s.loadBaseline(c.baselineSrc, c.noBaseline)
-	if err != nil {
-		return fail(stderr, err)
-	}
-	insts := s.collect(t, c.allUsers)
-	if len(insts) == 0 {
-		return fail(stderr, fmt.Errorf("%s is not installed on this host (nothing on PATH%s)", t.Name, map[bool]string{true: " or in per-user nvm/fnm dirs", false: ""}[c.allUsers]))
-	}
-	td := s.data(t)
-	target, reason := *line, "--line"
-	if target == "" && bl != nil {
-		if p, ok := bl.Tools[t.Name]; ok {
-			target, reason = p.TargetLine, "baseline target"
-		}
-	}
-	if target == "" {
-		target, reason = upstream.Recommended(t.Policy, td.lines), "upstream recommendation"
-	}
-
-	planner := plan.Planner{Sys: d.Sys}
-	var plans []plan.Plan
-	for _, inst := range insts {
-		cur, _ := td.line(inst.Line)
-		tgt, found := td.line(target)
-		if !found {
-			tgt = upstream.Line{Name: target}
-		}
-		var minimum string
-		if bl != nil {
-			minimum = bl.Check(inst).Minimum
-		}
-		plans = append(plans, planner.Build(ctx, plan.Request{
-			Tool: t, Inst: inst, Current: cur, Target: tgt, TargetFound: found,
-			TargetReason: reason, BaselineMin: minimum, Want: want,
-		}))
-	}
-	for _, w := range s.allWarnings() {
-		fmt.Fprintln(stderr, "warning:", w)
-	}
-	if c.asJSON {
-		if err := plan.WriteJSON(stdout, plans); err != nil {
-			return fail(stderr, err)
-		}
-		return 0
-	}
-	plan.WriteText(stdout, plans)
-	return 0
+	return t, func(in detect.Installation) bool { return in.Line == sel || in.User == sel || in.Version == sel }, nil
 }
 
 // -------------------------------------------------------------- baseline
@@ -387,7 +426,7 @@ type common struct {
 
 func (c *common) register(fs *flag.FlagSet) {
 	fs.BoolVar(&c.asJSON, "json", false, "machine-readable JSON output")
-	fs.BoolVar(&c.allUsers, "all-users", false, "include Node installed per user with nvm/fnm (root needed to read /home)")
+	fs.BoolVar(&c.allUsers, "all-users", true, "include Node installed per user with nvm/fnm (root needed to read /home)")
 	fs.BoolVar(&c.noCache, "no-cache", false, "ignore cached upstream data")
 	fs.BoolVar(&c.offline, "offline", false, "use cached data only; never call the network")
 	fs.StringVar(&c.baselineSrc, "baseline", "", "team baseline: file path or https URL")
@@ -400,12 +439,24 @@ type session struct {
 	up       Upstream
 	client   *upstream.Client // nil when Upstream was injected
 	det      detect.Detector
+	os       osinfo.OS
+	init     osinfo.Init
+	mgr      pkgmgr.Manager
 	byTool   map[string]*toolData
 	warnings []string
+	in       *bufio.Reader
 }
 
 func newSession(ctx context.Context, d Deps, c common) (*session, error) {
-	s := &session{ctx: ctx, d: d, up: d.Upstream, det: detect.Detector{Sys: d.Sys}, byTool: map[string]*toolData{}}
+	s := &session{ctx: ctx, d: d, up: d.Upstream, byTool: map[string]*toolData{}}
+	s.os = osinfo.Read(d.Sys)
+	s.init = osinfo.DetectInit(d.Sys)
+	mgr, err := pkgmgr.ForOS(d.Sys, s.os)
+	if err != nil {
+		s.warn("%v; packaged installs can't be inspected or upgraded", err)
+	}
+	s.mgr = mgr
+	s.det = detect.Detector{Sys: d.Sys, Mgr: mgr}
 	if s.up == nil {
 		cl := upstream.New("patchctl/" + d.Version)
 		cl.Offline = c.offline
@@ -423,6 +474,13 @@ func newSession(ctx context.Context, d Deps, c common) (*session, error) {
 	return s, nil
 }
 
+func (s *session) mgrName() string {
+	if s.mgr == nil {
+		return ""
+	}
+	return s.mgr.Name()
+}
+
 func (s *session) warn(format string, a ...any) {
 	s.warnings = append(s.warnings, fmt.Sprintf(format, a...))
 }
@@ -437,13 +495,12 @@ func (s *session) allWarnings() []string {
 	return out
 }
 
-// collect returns the PATH install plus, for node with allUsers, every
-// per-user nvm/fnm install (deduplicated by path).
+// collect returns every install of the tool plus, for node with allUsers,
+// every per-user nvm/fnm install (deduplicated by path).
 func (s *session) collect(t tools.Tool, allUsers bool) []detect.Installation {
-	var out []detect.Installation
+	out := s.det.Detect(s.ctx, t)
 	seen := map[string]bool{}
-	if inst, found := s.det.Detect(s.ctx, t); found {
-		out = append(out, inst)
+	for _, inst := range out {
 		seen[inst.Path] = true
 	}
 	if allUsers && t.Name == "node" {

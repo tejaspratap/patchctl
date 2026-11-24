@@ -16,6 +16,8 @@ type Report struct {
 	Host            string    `json:"host"`
 	GeneratedAt     time.Time `json:"generated_at"`
 	PatchctlVersion string    `json:"patchctl_version"`
+	OS              string    `json:"os,omitempty"`
+	PackageManager  string    `json:"package_manager,omitempty"`
 	Baseline        string    `json:"baseline,omitempty"` // where the baseline came from
 	Rows            []Row     `json:"rows"`
 	Warnings        []string  `json:"warnings,omitempty"`
@@ -52,8 +54,14 @@ func WriteJSON(w io.Writer, r Report) error {
 }
 
 func WriteTable(w io.Writer, r Report) error {
+	if r.OS != "" {
+		fmt.Fprintf(w, "host: %s · %s · %s\n", dash(r.Host), r.OS, dash(r.PackageManager))
+	}
 	if r.Baseline != "" {
-		fmt.Fprintf(w, "baseline: %s\n\n", r.Baseline)
+		fmt.Fprintf(w, "baseline: %s\n", r.Baseline)
+	}
+	if r.OS != "" || r.Baseline != "" {
+		fmt.Fprintln(w)
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "TOOL\tINSTALLED\tSOURCE\tLATEST SECURITY\tLATEST IN LINE\tBASELINE MIN\tTARGET LINE\tLINE EOL\tSTATUS")
@@ -86,18 +94,13 @@ func WriteTable(w io.Writer, r Report) error {
 		fmt.Fprintf(w, "warning: %s\n", warn)
 	}
 	if r.Worst().Severity() >= StatusUpdate.Severity() {
-		fmt.Fprintln(w, "\nNext: `patchctl plan <tool>` shows the patch and version-jump options.")
+		fmt.Fprintln(w, "\nNext: `sudo patchctl upgrade` lists the upgrades and applies the ones you pick; `patchctl plan <tool>` shows the details.")
 	}
 	return nil
 }
 
-// RowName is "tool" or "tool (user)" for per-user installs.
-func RowName(r Row) string {
-	if r.User != "" {
-		return r.Tool + " (" + r.User + ")"
-	}
-	return r.Tool
-}
+// RowName is how commands address the install: "php@8.5", "node@deploy".
+func RowName(r Row) string { return r.ID() }
 
 func label(s Status) string {
 	if s == StatusOK || s == StatusUnknown {

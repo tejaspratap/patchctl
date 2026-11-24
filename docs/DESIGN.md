@@ -38,7 +38,7 @@ Per-tool jump mechanics already encoded in `plan`:
 ### v0.2: `apply --patch`
 - Root only, with `flock /run/lock/patchctl.lock`, and an interactive confirmation unless `--yes` is passed.
 - **Pre-flight:** config test (`nginx -t`, `php-fpmX.Y -t`), free disk space, and apt lists no more than 1 hour old. Re-check the blockers from `plan`.
-- **Snapshot:** run `apt-get download` for the installed versions into `/var/lib/patchctl/rollback/<run-id>/` and write a `state.json`. This is required because the ondrej PPA and NodeSource keep only the latest version, so a rollback can't come from the repo.
+- **Snapshot:** save the installed versions into `/var/lib/patchctl/rollback/<tool>-<version>/` and write a `state.json`. Use `apt-get download` when the repo still has them, else `dpkg-repack`: the ondrej PPA keeps only its newest version, so a rollback can't come from that repo.
 - **Upgrade:** `apt-get install --only-upgrade pkg=ver…`, run non-interactively, keeping existing config files.
 - **Verify:** version probe, config test, `systemctl is-active`, an optional health URL (`/etc/patchctl/health.d/<tool>`), and post-hooks (`/etc/patchctl/hooks.d/<tool>.post`, for example `pm2 reload` as each app user).
 - **On failure:** reinstall the saved `.deb` files, verify again, exit non-zero, and log to `/var/log/patchctl.log` and journald.

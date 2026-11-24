@@ -88,7 +88,32 @@ type Planner struct {
 // DpkgFormat is the dpkg-query format used to list installed packages.
 const DpkgFormat = "-f=${db:Status-Abbrev} ${Package} ${Version}\n"
 
-const rollbackDir = "/var/lib/patchctl/rollback/<run-id>"
+// rollbackDir is where the installed packages are saved before a change.
+func rollbackDir(tool, version string) string {
+	return "/var/lib/patchctl/rollback/" + tool + "-" + version
+}
+
+// saveStep saves the installed .debs. Vendor repos such as the ondrej PPA
+// keep only their newest version, so when apt can't download the installed
+// one, dpkg-repack rebuilds it from the files on disk.
+func saveStep(dir string, pkgs []PkgChange) string {
+	return "Save current packages for rollback: mkdir -p " + dir + " && cd " + dir +
+		" && (apt-get download " + pinList(pkgs, false) +
+		" || { apt-get install -y dpkg-repack && dpkg-repack " + names(pkgs) + "; }) && ls *.deb"
+}
+
+// changed drops packages whose version stays the same, so the save and
+// upgrade commands only touch what moves.
+func changed(pkgs []PkgChange) []PkgChange {
+	out := make([]PkgChange, 0, len(pkgs))
+	for _, pk := range pkgs {
+		if pk.From != "" && pk.From == pk.To {
+			continue
+		}
+		out = append(out, pk)
+	}
+	return out
+}
 
 // Build returns the plan for one installation.
 func (p Planner) Build(ctx context.Context, r Request) Plan {
@@ -142,7 +167,7 @@ func (p Planner) patch(ctx context.Context, r Request, pkgs []PkgChange) (Option
 		}
 		o.Packages = p.candidates(ctx, pkgs)
 		o.Steps = p.aptPatchSteps(t, inst.Line, o.Packages, &o, true)
-		o.Rollback = rollbackText(t, inst.Line, o.Packages)
+		o.Rollback = rollbackText(t, inst.Line, o.From, o.Packages)
 		return o, ""
 
 	case inst.Package != "": // upstream apt repo (ondrej, nginx.org, ...) or a local .deb
@@ -164,7 +189,7 @@ func (p Planner) patch(ctx context.Context, r Request, pkgs []PkgChange) (Option
 			}
 		}
 		o.Steps = p.aptPatchSteps(t, inst.Line, o.Packages, &o, true)
-		o.Rollback = rollbackText(t, inst.Line, o.Packages)
+		o.Rollback = rollbackText(t, inst.Line, o.From, o.Packages)
 
 	default: // nvm, fnm, corepack, npm-global, manual
 		target := r.Current.Latest
@@ -193,9 +218,10 @@ func (p Planner) aptPatchSteps(t tools.Tool, line string, pkgs []PkgChange, o *O
 	if onlyUpgrade {
 		install = "apt-get install --only-upgrade -y "
 	}
+	moving := changed(pkgs)
 	steps = append(steps,
-		"Save current packages for rollback: cd "+rollbackDir+" && apt-get download "+pinList(pkgs, false),
-		"Upgrade: "+install+pinList(pkgs, true),
+		saveStep(rollbackDir(t.Name, o.From), moving),
+		"Upgrade: "+install+pinList(moving, true),
 		reload(t, line, pkgs),
 		"Verify: "+verify(t, line, pkgs),
 	)
@@ -320,14 +346,15 @@ func (p Planner) jumpNodeSource(r Request, o Option) (Option, string) {
 		repo = strings.Join(files, " ")
 	}
 	o.Packages = []PkgChange{{Name: "nodejs", From: r.Inst.PkgInstalled}}
+	dir := rollbackDir("node", r.Inst.Version)
 	o.Steps = []string{
-		"Save the current package for rollback: cd " + rollbackDir + " && apt-get download nodejs=" + r.Inst.PkgInstalled,
+		saveStep(dir, o.Packages),
 		fmt.Sprintf("Point NodeSource at the new line: in %s change node_%s.x to node_%s.x, then apt-get update", repo, from, to),
 		"Install: apt-get install -y nodejs",
 		"Rebuild native modules in each app (npm rebuild / pnpm rebuild), then reload the apps (pm2 reload all, as each app user)",
 		fmt.Sprintf("Verify: node --version shows v%s.x; check the apps' health", to),
 	}
-	o.Rollback = fmt.Sprintf("restore node_%s.x in %s, apt-get update, apt-get install --allow-downgrades -y %s/nodejs_*.deb, reload the apps", from, repo, rollbackDir)
+	o.Rollback = fmt.Sprintf("restore node_%s.x in %s, apt-get update, apt-get install --allow-downgrades -y %s/nodejs_*.deb, reload the apps", from, repo, dir)
 	o.Manual = []string{"Test the apps on Node " + to + " first (CI/staging); check package.json \"engines\" and .nvmrc"}
 	return o, ""
 }
@@ -384,7 +411,7 @@ func (p Planner) jumpSamePackages(ctx context.Context, r Request, pkgs []PkgChan
 		o.Manual = append(o.Manual, "Read the Docker Engine "+to+" release notes for breaking changes (API version, removed storage drivers/flags)")
 	}
 	o.Steps = p.aptPatchSteps(t, r.Inst.Line, o.Packages, &o, false)
-	o.Rollback = rollbackText(t, r.Inst.Line, o.Packages)
+	o.Rollback = rollbackText(t, r.Inst.Line, o.From, o.Packages)
 	return o, ""
 }
 
@@ -548,8 +575,8 @@ func verify(t tools.Tool, line string, pkgs []PkgChange) string {
 	return probe
 }
 
-func rollbackText(t tools.Tool, line string, pkgs []PkgChange) string {
-	return "apt-get install --allow-downgrades -y " + rollbackDir + "/*.deb, then " +
+func rollbackText(t tools.Tool, line, from string, pkgs []PkgChange) string {
+	return "apt-get install --allow-downgrades -y " + rollbackDir(t.Name, from) + "/*.deb, then " +
 		strings.TrimPrefix(reload(t, line, pkgs), "Reload: ")
 }
 

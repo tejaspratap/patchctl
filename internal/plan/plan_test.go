@@ -92,6 +92,30 @@ func TestPHPPatch(t *testing.T) {
 	}
 }
 
+// The ondrej PPA keeps only its newest version, so the rollback snapshot must
+// fall back to dpkg-repack, and extensions whose version doesn't move
+// (php8.3-imagick here) are left out of the save and upgrade commands.
+func TestPHPPatchRollbackSnapshot(t *testing.T) {
+	host := phpHost()
+	same := "3.7.0-4+ubuntu24.04.1+deb.sury.org+1"
+	host.Cmds["apt-cache policy php8.3-imagick"] = sys.FakeResult{Out: policy(same, same, ondrej)}
+	o := option(t, Planner{Sys: host}.Build(context.Background(), phpRequest(t)), "patch")
+
+	const dir = "/var/lib/patchctl/rollback/php-8.3.14"
+	save, upgrade := o.Steps[1], o.Steps[2]
+	for _, want := range []string{"mkdir -p " + dir, "cd " + dir, "apt-get download php8.3-cli=8.3.14-1", "|| { apt-get install -y dpkg-repack && dpkg-repack php8.3-cli php8.3-fpm; }"} {
+		if !strings.Contains(save, want) {
+			t.Errorf("save step missing %q:\n%s", want, save)
+		}
+	}
+	if strings.Contains(save, "imagick") || strings.Contains(upgrade, "imagick") {
+		t.Errorf("unchanged package in commands:\n%s\n%s", save, upgrade)
+	}
+	if !strings.Contains(o.Rollback, dir+"/*.deb") || strings.Contains(o.Rollback, "<run-id>") {
+		t.Errorf("rollback = %q", o.Rollback)
+	}
+}
+
 func TestPHPPatchBlockedWhenRepoLagsSecurityFix(t *testing.T) {
 	r := phpRequest(t)
 	r.Inst.PkgCandidate = "8.3.36-1+ubuntu24.04.1+deb.sury.org+1"
